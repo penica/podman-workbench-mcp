@@ -2,6 +2,22 @@
 
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [0.5.0] - 2026-12-23
+- **Changed:** containers and Compose services get an init as PID 1 (Podman's `--init`, catatonit) unless
+  `init` says otherwise or the image's command is an init itself (`/init`, systemd, tini, dumb-init, ...).
+  Zombies are reaped and a stop takes effect at once. A process killed by a signal now gives 128+signal (also
+  one that signals itself), and a missing command no longer fails at start: the container exits with code 1. An image that starts its own
+  init from a wrapper script needs `init=false`. New setting `default_init`; `false` gives the old behaviour.
+  On a host without catatonit the container starts without init, with a warning.
+- `container_run` and `container_create` report `init`; `compose_up` reports `warnings`.
+- A Compose stack made by an older version is recreated by its next `compose_up` if its services gain an init.
+- A stop of the HTTP server ends within seconds. Before, an open `subscriptions/listen` stream or a call in
+  flight held it until the service manager killed it. Calls get `shutdown_grace` (new, `5s`) and are then
+  answered with an error; the idle clean-up is ended in order.
+- **Changed:** `subscriptions/listen` is no longer offered; the server never had anything to announce.
+- Needs `mcp>=2.3`. New direct dependencies `uvicorn` and `sse-starlette>=3.2` (both came with `mcp` before).
+- A Compose call that is cancelled ends its `podman-compose` process.
+
 ## [0.4.0] - 2026-12-23
 - CDI devices (e.g. `nvidia.com/gpu=all`) can be listed in `allowed_devices` and used by containers and Compose
   services; such containers show `gpu: true`.

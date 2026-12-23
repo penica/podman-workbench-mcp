@@ -563,3 +563,82 @@ def test_cdi_device(env):
             run(compose.down(PROJECT))
     finally:
         wb.config.allowed_devices = allowed
+
+
+ZOMBIES = "sleep 1; grep -l '^State:.Z' /proc/[0-9]*/status 2>/dev/null | wc -l"
+
+
+@pytest.mark.parametrize("init,zombies,code", [(None, "0", 143), (False, "5", 137)])
+def test_default_init(env, init, zombies, code):
+    run, wb, _ = env
+    name = f"pwm-test-init-{init}".lower()
+    result = run(wb.run(PROJECT, IMAGE, name=name, command=["sleep", "60"], init=init, mount_project=False))
+    assert result["init"] is (init is None)
+    assert run(wb.inspect(name))["HostConfig"].get("Init", False) is (init is None)
+    for _ in range(5):  # each leaves an orphan for PID 1
+        run(wb.exec(name, ["sh", "-c", "sleep 0.1 & exit 0"]))
+    assert run(wb.exec(name, ["sh", "-c", ZOMBIES]))["stdout"].strip() == zombies
+    assert run(wb.action(name, "stop", 2))["exit_code"] == code
+    run(wb.remove(name))
+
+
+def test_init_keeps_stdin_and_exit_code(env):
+    run, wb, _ = env
+    command = ["sh", "-c", "cat; exit 3"]
+    result = run(wb.run(PROJECT, IMAGE, command=command, stdin="in\n", wait=True, remove=True))
+    assert (result["init"], result["exit_code"]) == (True, 3) and "in" in result["logs"], result
+
+
+@pytest.mark.parametrize(
+    "image",
+    ["ghcr.io/linuxserver/baseimage-alpine:3.22", "docker.io/almalinux/9-init:latest"],
+    ids=["s6-overlay", "systemd"],
+)
+def test_images_that_bring_their_own_init(env, image):
+    run, wb, _ = env
+    run(wb.pull(image))
+    for init, state in ((None, "running"), (True, "exited")):
+        result = run(wb.run(PROJECT, image, init=init, mount_project=False))
+        try:
+            assert result["init"] is bool(init)
+            run(asyncio.sleep(8))
+            assert run(wb.inspect(result["id"]))["State"]["Status"] == state
+        finally:
+            run(wb.remove(result["id"], force=True))
+
+
+def test_compose_services_get_an_init(env):
+    run, wb, project = env
+    compose = Compose(wb)
+    (project / "init.yaml").write_text(
+        "services:\n"
+        f"  a:\n    image: {IMAGE}\n    command: sleep 60\n"
+        f"  b:\n    image: {IMAGE}\n    command: sleep 60\n    init: false\n    stop_grace_period: 1s\n"
+    )
+    try:
+        result = run(compose.up(PROJECT, file="init.yaml", mount_project=False))
+        assert result["warnings"] == []
+        inits = {
+            c["name"].rsplit("_", 2)[-2]: run(wb.inspect(c["name"]))["HostConfig"].get("Init", False)
+            for c in result["containers"]
+        }
+        assert inits == {"a": True, "b": False}
+    finally:
+        run(compose.down(PROJECT))
+
+
+@pytest.mark.skipif(not os.environ.get("PWM_TEST_NO_INIT"), reason="for a host without catatonit")
+def test_host_without_an_init_program(env):
+    run, wb, project = env
+    result = run(wb.run(PROJECT, IMAGE, name="pwm-test-noinit", command=["true"], wait=True, remove=True))
+    assert result["init"] is False and "catatonit" in result["warnings"][0], result
+    with pytest.raises(PodmanError, match="lookup init binary"):
+        run(wb.create(PROJECT, IMAGE, command=["true"], init=True))
+    compose = Compose(wb)
+    (project / "noinit.yaml").write_text(f"services:\n  a:\n    image: {IMAGE}\n    command: sleep 60\n")
+    try:
+        result = run(compose.up(PROJECT, file="noinit.yaml", mount_project=False))
+        assert "catatonit" in result["warnings"][0]
+        assert [c["state"] for c in result["containers"]] == ["running"], result
+    finally:
+        run(compose.down(PROJECT))

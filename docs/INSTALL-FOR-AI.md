@@ -1,6 +1,6 @@
 # Installing podman-workbench-mcp: instructions for a coding agent
 
-This guide is for version 0.4.0. Follow the steps in order. Every step can be run again safely. Target: a
+This guide is for version 0.5.0. Follow the steps in order. Every step can be run again safely. Target: a
 fresh Ubuntu 26.04 host; the result listens on `127.0.0.1` only and requires a token.
 
 **ASK HUMAN** marks a step where you stop, show the exact command and what it does, and wait for a yes.
@@ -32,7 +32,7 @@ they are only on internal networks. The server installs no firewall rules
 
 If packages are missing, **ASK HUMAN**:
 ```sh
-sudo apt update && sudo apt install -y podman podman-compose python3-venv uidmap passt
+sudo apt update && sudo apt install -y podman podman-compose catatonit python3-venv uidmap passt
 ```
 
 ## 2. Choose the user
@@ -53,7 +53,7 @@ sudo loginctl enable-linger "$(id -un)"
 ```
 
 ## 3. Install
-Take the wheel (for this version `podman_workbench_mcp-0.4.0-py3-none-any.whl`) of the latest release at
+Take the wheel (for this version `podman_workbench_mcp-0.5.0-py3-none-any.whl`) of the latest release at
 <https://github.com/penica/podman-workbench-mcp/releases>. The package is not on PyPI.
 
 ```sh

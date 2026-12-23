@@ -8,6 +8,7 @@ A TOML file (`--config` or `PWM_CONFIG`) and `PWM_<KEY>` environment variables; 
 |---|---|---|
 | `transport` | `stdio` | `stdio` or `http` (Streamable HTTP) |
 | `host`, `port`, `path` | `127.0.0.1`, `9300`, `/mcp` | HTTP listener |
+| `shutdown_grace` | `5s` | HTTP: how long a stop waits for tool calls in flight ([below](#stopping)) |
 | `auth_token` | empty | bearer token; empty means no authentication |
 | `api_enabled` | `false` | serve the [portal API](PORTAL-INTERFACE.md) under `/api/v1` |
 | `api_token` | empty | bearer token for `/api/v1`; empty means `auth_token` applies there |
@@ -25,6 +26,7 @@ A TOML file (`--config` or `PWM_CONFIG`) and `PWM_<KEY>` environment variables; 
 | `default_cpus`, `max_cpus` | `2`, `4` | CPU limit per container |
 | `default_memory`, `max_memory` | `2g`, `8g` | memory limit per container (no extra swap) |
 | `default_pids` | `2048` | process limit, also the maximum |
+| `default_init` | `true` | an init as PID 1 unless the call or the image says otherwise ([below](#init)) |
 | `log_driver`, `log_max_size` | `k8s-file`, `10m` | container logs; the size is also the maximum |
 | `max_build_context`, `max_output` | `1g`, `200k` | size limits |
 | `label_key` | `dev.project` | label that holds the project name |
@@ -46,3 +48,27 @@ be listed exactly as it is asked for: `nvidia.com/gpu=all` does not allow `nvidi
 round. The host has to provide the CDI specification (for NVIDIA: `nvidia-ctk cdi generate`). Use them in
 `devices` of `container_run`, `container_create` and a Compose service; `deploy.resources.reservations` is
 ignored.
+
+## Init
+A program that is PID 1 reaps no orphans unless written for it, and ignores signals it has no handler for, so
+containers collect zombies and are killed only after the stop timeout. With `default_init`, `container_run`,
+`container_create` and Compose services therefore run Podman's `--init` (catatonit, package `catatonit`).
+- `init=true` or `init=false` (Compose: `init:`) always wins.
+- No init is added when the first word of what the container runs is an init: `init` (`/init` of s6-overlay,
+  `/sbin/init`), `systemd`, `tini`, `tini-static`, `dumb-init`, `catatonit`, `my_init`, `s6-svscan`.
+- An image that starts s6-overlay or systemd **from a wrapper script** is not recognised and exits at once
+  (s6: "can only run as pid 1"): pass `init=false`.
+- With init, a process killed by a signal gives exit code 128+signal, also one that signals itself (as PID 1
+  it survives that). A command that does not exist no longer makes `container_run` fail: the container
+  starts and exits with code 1.
+- Without catatonit on the host, containers start without init and the result has a warning; `init=true`
+  fails with Podman's "lookup init binary" error.
+
+## Stopping
+On SIGTERM or SIGINT the HTTP server takes no new connections, gives tool calls in flight `shutdown_grace` to
+finish and answers the rest with an error ("the server is stopping and interrupted this call"). Containers that
+such a call created are kept, also with `remove=true`; a running `podman-compose` is ended. Then the event streams of the clients
+are closed, and requests still open after 3 seconds (for example of the portal API) are cancelled. A stop takes
+under a second without calls in flight, and about `shutdown_grace` plus 1 to 5 seconds with them; keep that
+below the service manager's stop timeout (systemd: 90 s). The server announces no changes to its clients, so
+it does not offer `subscriptions/listen`.

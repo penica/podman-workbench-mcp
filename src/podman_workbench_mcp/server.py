@@ -20,6 +20,7 @@ from .config import Config, parse_duration
 from .errors import WorkbenchError
 from .idle import Cleaner
 from .ops import Workbench
+from .shutdown import Calls, HttpServer, orderly_exit
 
 log = logging.getLogger("podman_workbench_mcp")
 
@@ -53,10 +54,17 @@ def instructions(config: Config) -> str:
     )
 
 
-def create_server(config: Config, workbench: Workbench | None = None) -> MCPServer:
+def create_server(
+    config: Config, workbench: Workbench | None = None, calls: Calls | None = None
+) -> MCPServer:
     wb = workbench or Workbench(config, PodmanClient(config.socket))
+    calls = calls or Calls()
     compose = Compose(wb)
-    server = MCPServer("podman-workbench-mcp", version=__version__, instructions=instructions(config))
+    # subscriptions=False: nothing here ever changes while the server runs, so there is nothing to
+    # announce, and a subscriptions/listen stream would only stay open until the server is stopped
+    server = MCPServer(
+        "podman-workbench-mcp", version=__version__, instructions=instructions(config), subscriptions=False
+    )
 
     def tool(function):
         """Register a tool and report our own errors as tool errors."""
@@ -64,7 +72,7 @@ def create_server(config: Config, workbench: Workbench | None = None) -> MCPServ
         @functools.wraps(function)
         async def wrapper(*args, **kwargs):
             try:
-                return await function(*args, **kwargs)
+                return await calls.run(function(*args, **kwargs))
             except (WorkbenchError, ValueError, TypeError, OSError) as exc:
                 raise ToolError(str(exc)) from exc
 
@@ -99,7 +107,7 @@ def create_server(config: Config, workbench: Workbench | None = None) -> MCPServ
         restart: str | None = None,
         networks: dict[str, str] | None = None,
         no_network: bool = False,
-        init: bool = False,
+        init: bool | None = None,
         read_only: bool = False,
         cap_drop: list[str] | None = None,
         no_new_privileges: bool = False,
@@ -121,6 +129,12 @@ def create_server(config: Config, workbench: Workbench | None = None) -> MCPServ
         logs; remove=true then deletes it. Use this for test runs and builds. stdin (with wait) is fed to it.
         networks: {"name": "10.0.0.5"} joins networks made with network_create, "" for any address.
         no_network=true gives no network at all. tmpfs: {"/tmp": "size=64m,noexec"}. cap_drop: ["all"].
+        init: by default an init runs as PID 1 (it reaps zombies and passes signals on), except for images
+        that start their own. Pass init=false for an image that must be PID 1 (s6-overlay, systemd and
+        the like, also behind a wrapper script: it exits at once otherwise). With init, a process killed
+        by a signal gives exit code 128+signal (also one that signals itself, which as PID 1 it survives)
+        and a command that does not exist does not fail at start but exits with code 1. The result's
+        "init" says what was done.
         pull: missing, never or always. keep=true protects the container from prune and clean-up.
         """
         return await wb.run(
@@ -182,7 +196,7 @@ def create_server(config: Config, workbench: Workbench | None = None) -> MCPServ
         restart: str | None = None,
         networks: dict[str, str] | None = None,
         no_network: bool = False,
-        init: bool = False,
+        init: bool | None = None,
         read_only: bool = False,
         cap_drop: list[str] | None = None,
         no_new_privileges: bool = False,
@@ -191,7 +205,8 @@ def create_server(config: Config, workbench: Workbench | None = None) -> MCPServ
         pull: str = "missing",
         keep: bool = False,
     ) -> dict:
-        """Create a container without starting it. Arguments as for container_run."""
+        """Create a container without starting it. Arguments as for container_run, also the init it gets by
+        default (init=false for an image that must be PID 1)."""
         return await wb.create(
             project,
             image,
@@ -374,6 +389,8 @@ def create_server(config: Config, workbench: Workbench | None = None) -> MCPServ
 
         name separates several stacks of one project; env fills ${VAR} in the file (with the file's .env).
         Only a safe subset of Compose is accepted; the error names what is not allowed.
+        A service without "init:" gets one as in container_run; set "init: false" for an image that must be
+        PID 1.
         """
         return await compose.up(project, file, name, env, build, mount_project)
 
@@ -473,24 +490,27 @@ def http_app(config: Config, server: MCPServer, wb: Workbench):
     return app
 
 
-async def cleanup_loop(config: Config, wb: Workbench) -> None:
+async def cleanup_loop(config: Config, wb: Workbench, stop: asyncio.Event) -> None:
     cleaner = Cleaner(config, wb)
-    while True:
+    while not stop.is_set():
         try:
             report = await cleaner.run()
             if any(report.values()):
                 log.info("idle clean-up: %s", report)
         except Exception:  # keep the loop alive whatever Podman answers
             log.exception("idle clean-up failed")
-        await asyncio.sleep(parse_duration(config.cleanup_interval))
+        with suppress(TimeoutError):
+            await asyncio.wait_for(stop.wait(), parse_duration(config.cleanup_interval))
 
 
 async def serve(config: Config) -> None:
     wb = Workbench(config, PodmanClient(config.socket))
-    server = create_server(config, wb)
+    calls = Calls()
+    server = create_server(config, wb, calls)
     if config.cleanup_max_age:
         log.warning("cleanup_max_age is no longer used; see idle_cleanup in docs/CLEANUP.md")
-    cleaner = asyncio.create_task(cleanup_loop(config, wb)) if config.idle_cleanup else None
+    stop = asyncio.Event()
+    cleaner = asyncio.create_task(cleanup_loop(config, wb, stop)) if config.idle_cleanup else None
     try:
         if config.transport == "stdio":
             await server.run_stdio_async()
@@ -498,10 +518,21 @@ async def serve(config: Config) -> None:
             import uvicorn
 
             app = http_app(config, server, wb)
-            await uvicorn.Server(uvicorn.Config(app, host=config.host, port=config.port)).serve()
+            http = HttpServer(
+                uvicorn.Config(app, host=config.host, port=config.port),
+                calls,
+                parse_duration(config.shutdown_grace),
+            )
+            with orderly_exit():
+                await http.serve()
     finally:
-        if cleaner:
-            cleaner.cancel()
-            with suppress(asyncio.CancelledError):
-                await cleaner
+        await stop_cleanup(cleaner, stop)
         await wb.client.close()
+
+
+async def stop_cleanup(cleaner: asyncio.Task | None, stop: asyncio.Event) -> None:
+    """End the clean-up loop; a pass that is running gets a moment to finish and save what it did."""
+    stop.set()
+    if cleaner:
+        with suppress(TimeoutError, asyncio.CancelledError):
+            await asyncio.wait_for(cleaner, 1)

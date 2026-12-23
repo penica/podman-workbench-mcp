@@ -67,6 +67,7 @@ class Config:
     default_memory: str = "2g"
     max_memory: str = "8g"
     default_pids: int = 2048
+    default_init: bool = True  # an init as PID 1, unless the caller says otherwise or the image has one
     max_build_context: str = "1g"
     max_output: str = "200k"
     # Network
@@ -79,6 +80,8 @@ class Config:
     host: str = "127.0.0.1"
     port: int = 9300
     path: str = "/mcp"
+    # HTTP: how long a stop waits for tool calls in flight before it interrupts them
+    shutdown_grace: str = "5s"
     auth_token: str = ""
     allowed_hosts: list[str] = dataclasses.field(default_factory=list)
     allowed_origins: list[str] = dataclasses.field(default_factory=list)
@@ -143,6 +146,7 @@ class Config:
         ):
             if not 0 < parse_duration(getattr(self, first)) < parse_duration(getattr(self, then)):
                 raise ValueError(f"need 0 < {first} < {then}")
+        parse_duration(self.shutdown_grace)
         for positive in ("idle_extend_max", "idle_keep_reminder", "cleanup_interval"):
             if not parse_duration(getattr(self, positive)):
                 raise ValueError(f"{positive} must be longer than 0")

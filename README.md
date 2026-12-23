@@ -14,6 +14,7 @@ For testing and test builds, not for production.
 - Python 3.11 or newer.
 - Podman 5 with its API socket (`systemctl --user enable --now podman.socket`).
 - `podman-compose` 1.5 or newer for the Compose tools.
+- `catatonit` on the Podman host, the init of containers ([Init](docs/CONFIGURATION.md#init)).
 - The server runs on the Podman host: it checks paths and devices there, and reads memory peaks from cgroups.
 - For NVIDIA GPUs: the NVIDIA driver and Container Toolkit on the host, with a CDI specification.
 

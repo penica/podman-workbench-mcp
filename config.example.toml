@@ -3,6 +3,7 @@ transport = "http"
 host = "127.0.0.1"
 port = 9300
 path = "/mcp"
+# shutdown_grace = "5s"           # a stop waits this long for tool calls in flight, then interrupts them
 # auth_token = ""                 # if set, clients send "Authorization: Bearer <token>"
 api_enabled = false               # portal API under /api/v1 (docs/PORTAL-INTERFACE.md)
 # api_token = ""                  # token for /api/v1; without it auth_token applies there too
@@ -22,6 +23,7 @@ max_cpus = 4.0
 default_memory = "2g"
 max_memory = "8g"
 default_pids = 2048               # also the maximum
+default_init = true               # an init as PID 1 (catatonit), unless the call or the image says otherwise
 log_max_size = "10m"              # also the maximum
 
 label_key = "dev.project"

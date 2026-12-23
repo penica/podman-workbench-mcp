@@ -9,7 +9,7 @@ repo=$(cd "$(dirname "$0")/.." && pwd)
 deps=$(mktemp -d)
 trap 'rm -rf "$deps"' EXIT
 
-uv pip install -q --target "$deps" 'mcp>=2,<3' httpx pyyaml pytest
+uv pip install -q --target "$deps" 'mcp>=2.3,<3' httpx pyyaml pytest
 
 # Everything on the host goes into one temporary folder in the user's home, removed afterwards.
 remote="h=\$(getent passwd $user | cut -d: -f6); u=\$(id -u $user)

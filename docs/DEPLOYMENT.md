@@ -5,7 +5,7 @@ Run the server as the user that owns the rootless Podman, as a systemd user serv
 ## Install
 ```sh
 python3 -m venv ~/pwm-venv
-~/pwm-venv/bin/pip install /path/to/podman_workbench_mcp-0.4.0-py3-none-any.whl
+~/pwm-venv/bin/pip install /path/to/podman_workbench_mcp-0.5.0-py3-none-any.whl
 ~/pwm-venv/bin/podman-workbench-mcp --version
 systemctl --user enable --now podman.socket
 ```
@@ -53,10 +53,14 @@ that ([SECURITY.md](SECURITY.md#keeping-containers-away-from-the-server)).
 
 ## Upgrade
 ```sh
-~/pwm-venv/bin/pip install --upgrade /path/to/podman_workbench_mcp-0.4.0-py3-none-any.whl
+~/pwm-venv/bin/pip install --upgrade /path/to/podman_workbench_mcp-0.5.0-py3-none-any.whl
 systemctl --user restart podman-workbench-mcp
 ```
 No setting has to change. To serve the portal API, add `api_enabled = true`.
+
+0.5.0 starts containers with an init by default ([CONFIGURATION.md](CONFIGURATION.md#init)); install
+`catatonit` if the host lacks it, or set `default_init = false` for the old behaviour. The next
+`compose_up` of an existing stack recreates the services that gain an init.
 
 0.3.0 replaces the age-based `cleanup_max_age` (now ignored) with the idle clean-up: add `idle_cleanup = true`,
 and `notify_spool` if project owners should be told ([CLEANUP.md](CLEANUP.md)).

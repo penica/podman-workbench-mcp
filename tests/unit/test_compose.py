@@ -1,4 +1,5 @@
 import asyncio
+import os
 
 import pytest
 import yaml
@@ -146,3 +147,23 @@ def test_stack_of_another_project_is_refused(compose, root, podman):
     podman.on("GET", "/containers/json", [{"Labels": {"dev.project": "other"}}])
     with pytest.raises(PolicyError, match="belongs to another"):
         asyncio.run(compose.up("demo"))
+
+
+def test_a_cancelled_call_ends_podman_compose(wb, compose, tmp_path):
+    started = tmp_path / "pid"
+    command = tmp_path / "compose"
+    command.write_text(f"#!/bin/sh\necho $$ > {started}.tmp && mv {started}.tmp {started}\nexec sleep 60\n")
+    command.chmod(0o755)
+    wb.config.compose_command = str(command)
+
+    async def check():
+        running = asyncio.create_task(compose._run("demo", {}, "up"))
+        while not started.exists():
+            await asyncio.sleep(0.05)
+        running.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await running
+
+    asyncio.run(check())
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(started.read_text()), 0)

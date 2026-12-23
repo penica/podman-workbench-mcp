@@ -20,6 +20,10 @@ from .idle import CREATING, Store, stamp
 from .policy import DEVICES_LABEL, Policy, check_name, within
 
 COMPOSE_LABEL = "io.podman.compose.project"
+# First word of an image's command: it is an init itself, and some of them exit unless they are PID 1.
+OWN_INITS = {"init", "my_init", "systemd", "s6-svscan", "tini", "tini-static", "dumb-init", "catatonit"}
+NO_INIT_BINARY = "lookup init binary"  # Podman's error when the host has no catatonit
+WITHOUT_INIT = "no init program (catatonit) on the Podman host: started without init"
 log = logging.getLogger(__name__)
 CGROUP_ROOT = "/sys/fs/cgroup"
 GPU_DEVICES = ("/dev/dri", "/dev/nvidia", "/dev/kfd")
@@ -238,7 +242,7 @@ class Workbench:
         restart: str | None = None,
         networks: dict[str, str] | None = None,
         no_network: bool = False,
-        init: bool = False,
+        init: bool | None = None,
         read_only: bool = False,
         cap_drop: list[str] | None = None,
         no_new_privileges: bool = False,
@@ -328,7 +332,6 @@ class Workbench:
         if read_only:
             spec |= {"read_only_filesystem": True, "read_write_tmpfs": False}
         flags = {
-            "init": init,
             "no_new_privileges": no_new_privileges,
             "cap_drop": cap_drop,
             "stdin": open_stdin,
@@ -342,13 +345,56 @@ class Workbench:
             await self.pull(image)
         elif pull == "missing":
             await self._ensure_image(image)
-        response = await self.client.request("POST", "/containers/create", body=spec, timeout=600)
+        automatic = init is None
+        if automatic:  # only now is the image sure to be here
+            init = await self.wants_init(image, entrypoint, command)
+        if init:
+            spec["init"] = True
+        warnings = []
+        try:
+            response = await self.client.request("POST", "/containers/create", body=spec, timeout=600)
+        except PodmanError as exc:
+            if not (automatic and init and NO_INIT_BINARY in str(exc)):
+                raise
+            del spec["init"]
+            init = False
+            warnings.append(WITHOUT_INIT)
+            response = await self.client.request("POST", "/containers/create", body=spec, timeout=600)
         data = response.json()
         log.info(
             "action=container_create container=%s id=%s project=%s", name or "-", data["Id"][:12], project
         )
         self.store.touch(f"container:{data['Id']}", "container_create")
-        return {"id": data["Id"][:12], "warnings": data.get("Warnings") or []}
+        return {"id": data["Id"][:12], "init": init, "warnings": warnings + (data.get("Warnings") or [])}
+
+    async def wants_init(
+        self, image: str, entrypoint: list[str] | None = None, command: list[str] | None = None
+    ) -> bool:
+        """Whether a container whose caller said nothing about init gets one."""
+        if not self.config.default_init:
+            return False
+        response = await self.client.request("GET", f"/images/{segment(image)}/json", ok=(404,))
+        if response.status_code == 404:  # pull="never": creating the container will say so
+            return False
+        config = response.json().get("Config") or {}
+        if entrypoint:  # replaces the image's entrypoint, and its command with it
+            argv = [*entrypoint, *(command or [])]
+        else:
+            argv = [*(config.get("Entrypoint") or []), *(command or config.get("Cmd") or [])]
+        return not (argv and str(argv[0]).rsplit("/", 1)[-1] in OWN_INITS)
+
+    async def has_init_binary(self, project: str, image: str) -> bool:
+        """Podman says only when a container is created whether the host has an init program."""
+        spec = {"image": image, "command": ["true"], "init": True, "netns": {"nsmode": "none"}}
+        spec["labels"] = self.policy.labels(project)
+        try:
+            response = await self.client.request("POST", "/containers/create", body=spec, timeout=600)
+        except PodmanError as exc:
+            if NO_INIT_BINARY in str(exc):
+                return False
+            raise
+        await self.delete_container(response.json()["Id"], {"force": "true"})
+        return True
 
     async def run(
         self,

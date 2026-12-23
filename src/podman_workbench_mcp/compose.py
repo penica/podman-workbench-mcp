@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import shutil
 import tempfile
 
@@ -19,7 +20,7 @@ import yaml
 from .client import segment
 from .errors import PodmanError, PolicyError, WorkbenchError
 from .idle import CREATING
-from .ops import COMPOSE_LABEL, Workbench
+from .ops import COMPOSE_LABEL, WITHOUT_INIT, Workbench
 from .policy import DEVICES_LABEL, check_name
 
 FILES = ("compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml")
@@ -371,6 +372,7 @@ class Compose:
                 await self.workbench.pull(service["image"])
             else:
                 await self.workbench._ensure_image(service["image"])
+        warnings = await self._add_init(project, document)
         log.info("action=compose_up stack=%s project=%s", compose_name, project)
         output = await self._run(compose_name, document, "up", "-d")
         await self._limit_swap(project, name, compose_name, document)
@@ -378,8 +380,31 @@ class Compose:
             "compose_project": compose_name,
             "built": built,
             "output": output,
+            "warnings": warnings,
             "containers": await self.ps(project, name),
         }
+
+    async def _add_init(self, project: str, document: dict) -> list[str]:
+        """Give services that say nothing about init one, as containers get it."""
+
+        def words(value):
+            return shlex.split(value) if isinstance(value, str) else value
+
+        wanting = [
+            service
+            for service in document["services"].values()
+            if "init" not in service
+            and await self.workbench.wants_init(
+                service["image"], words(service.get("entrypoint")), words(service.get("command"))
+            )
+        ]
+        if not wanting:
+            return []
+        if not await self.workbench.has_init_binary(project, wanting[0]["image"]):
+            return [WITHOUT_INIT]
+        for service in wanting:
+            service["init"] = True
+        return []
 
     async def _limit_swap(self, project: str, name: str | None, compose_name: str, document: dict) -> None:
         """podman-compose cannot set the swap limit, and Podman's default allows as much swap as memory."""
@@ -449,9 +474,11 @@ class Compose:
             try:
                 out, _ = await asyncio.wait_for(process.communicate(), 1800)
             except TimeoutError:
-                process.kill()
-                await process.wait()
                 raise WorkbenchError("podman-compose timed out") from None
+            finally:  # also when the call is cancelled: it must not run on without its file
+                if process.returncode is None:
+                    process.kill()
+                    await process.wait()
         text = self.workbench._trim(out.decode(errors="replace"))
         if process.returncode:
             raise WorkbenchError(f"podman-compose failed:\n{text}")
