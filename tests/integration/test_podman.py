@@ -4,8 +4,10 @@ Everything is created for the project PROJECT (so it carries that label) and rem
 """
 
 import asyncio
+import dataclasses
 import os
 import shutil
+import time
 from pathlib import Path
 
 import httpx
@@ -15,6 +17,7 @@ from podman_workbench_mcp.client import PodmanClient
 from podman_workbench_mcp.compose import Compose
 from podman_workbench_mcp.config import Config, default_socket
 from podman_workbench_mcp.errors import PodmanError, PolicyError
+from podman_workbench_mcp.idle import Cleaner, Store
 from podman_workbench_mcp.ops import Workbench
 from podman_workbench_mcp.server import create_server, http_app
 
@@ -404,3 +407,159 @@ def test_portal_api(env):
     assert plan["dry_run"] and plan["containers"] == [name], plan
     assert run(call("DELETE", f"/containers/{ident}?force=true"))["removed"] == ident
     assert run(call("GET", f"/containers?project={PROJECT}"))["containers"] == []
+
+
+def test_idle_cleanup(env, tmp_path):
+    """The whole sequence against a real Podman, with the clock moved instead of waiting."""
+    run, wb, _ = env
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    previous, store = wb.config, wb.store
+    wb.config = dataclasses.replace(previous, idle_cleanup=True, notify_spool=str(spool))
+    wb.store = Store(str(tmp_path / "state"))
+    offset = [0.0]
+    wb.store.clock = lambda: time.time() + offset[0]
+    cleaner = Cleaner(wb.config, wb)
+
+    def at(hours):
+        offset[0] = hours * 3600
+        report = run(cleaner.run())
+        assert not report["failed"], report
+        return report
+
+    def delivered():
+        for path in spool.glob("*.json"):
+            path.unlink()
+
+    try:
+        name = "pwm-test-idle"
+        image = "localhost/pwm-test-idle:latest"
+        (env[2] / "Containerfile").write_text(f"FROM {IMAGE}\nRUN true\n")
+        run(wb.build(PROJECT, image))
+        run(wb.create_network(PROJECT, "pwm-test-idle-net"))
+        run(wb.create_volume(PROJECT, "pwm-test-idle-vol"))
+        run(
+            wb.run(
+                PROJECT,
+                image,
+                name=name,
+                command=["sleep", "600"],
+                init=True,
+                network="pwm-test-idle-net",
+                volumes={"pwm-test-idle-vol": "/v"},
+                mount_project=False,
+            )
+        )
+        at(0)
+        assert at(4.1)["notices"] == [PROJECT]
+        delivered()
+        at(4.2)
+        assert at(8.5)["stopped"] == [name]
+        (entry,) = run(wb.overview(PROJECT))
+        assert entry["state"] != "running" and entry["last_action"] == "container_run", entry
+        at(8.6)
+        assert at(12.5)["notices"] == [PROJECT]
+        # what the stopped container uses (network, volume, image) is not announced as unused
+        units, _ = run(cleaner.units())
+        ours = {u.describe() for u in units if "idle" in u.name}
+        assert ours == {f"container {name}"}, ours
+        delivered()
+        at(12.6)
+        assert at(25)["deleted"] == [name]
+        # its volume and network are now unused: their own, longer clock runs
+        assert [v["name"] for v in run(wb.volumes(PROJECT))] == ["pwm-test-idle-vol"]
+        day = 24
+        assert at(25 + 5 * day)["notices"] == [PROJECT]
+        delivered()
+        at(25 + 5 * day + 1)
+        report = at(25 + 15 * day)
+        gone = {"network pwm-test-idle-net", "volume pwm-test-idle-vol", f"image {image}"}
+        assert gone <= set(report["deleted"]), report
+    finally:
+        wb.config, wb.store = previous, store
+
+
+def test_idle_sees_cpu_and_network_use(env, tmp_path):
+    run, wb, _ = env
+    previous, store = wb.config, wb.store
+    wb.config = dataclasses.replace(previous, idle_cleanup=True, idle_network_bytes="1k")
+    wb.store = Store(str(tmp_path / "state"))
+    cleaner = Cleaner(wb.config, wb)
+    serve = "printf 'HTTP/1.0 200 OK\\r\\n\\r\\n'; head -c 20000 /dev/zero"
+    commands = {
+        "pwm-test-spin": ["sh", "-c", "while :; do :; done"],
+        "pwm-test-serve": ["sh", "-c", f"while true; do ({serve}) | nc -l -p 80; done"],
+        "pwm-test-bridged": ["sh", "-c", f"while true; do ({serve}) | nc -l -p 80; done"],
+        "pwm-test-quiet": ["sleep", "60"],
+    }
+    bindings = []
+    try:
+        run(wb.create_network(PROJECT, "pwm-test-idle-bridge"))
+        for name, command in commands.items():
+            ports = [{"container": 80}] if name in ("pwm-test-serve", "pwm-test-bridged") else None
+            options = {"name": name, "command": command, "ports": ports, "init": True, "mount_project": False}
+            if name == "pwm-test-bridged":
+                options["network"] = "pwm-test-idle-bridge"
+            result = run(wb.run(PROJECT, IMAGE, **options))
+            if ports:
+                bindings.append(result["ports"]["80/tcp"][0])
+        run(cleaner.run())
+
+        async def fetch(binding):
+            reader, writer = await asyncio.open_connection(ADDRESS, int(binding["HostPort"]))
+            writer.write(b"GET / HTTP/1.0\r\n\r\n")
+            await asyncio.wait_for(reader.readexactly(10000), 10)
+            writer.close()
+
+        for binding in bindings:
+            run(fetch(binding))
+        run(asyncio.sleep(5))
+        run(cleaner.run())
+        activity = {c["name"]: c["last_action"] for c in run(wb.list_containers(PROJECT))}
+        assert activity["pwm-test-spin"] == "cpu use", activity
+        assert activity["pwm-test-serve"] == "network traffic", activity
+        assert activity["pwm-test-bridged"] == "network traffic", activity
+        assert activity["pwm-test-quiet"] not in ("cpu use", "network traffic"), activity
+    finally:
+        for name in commands:
+            run(wb.remove(name, force=True))
+        run(wb.remove_network("pwm-test-idle-bridge"))
+        wb.config, wb.store = previous, store
+
+
+def test_cdi_device(env):
+    """Set PWM_TEST_CDI to a CDI name whose device sets PWM_CDI=yes (no real hardware needed)."""
+    run, wb, project = env
+    device = os.environ.get("PWM_TEST_CDI")
+    if not device:
+        pytest.skip("no CDI device")
+    allowed, wb.config.allowed_devices = wb.config.allowed_devices, [device]
+    try:
+        command = ["sh", "-c", "echo cdi=$$PWM_CDI"]
+        result = run(
+            wb.run(
+                PROJECT,
+                IMAGE,
+                command=["sh", "-c", "echo cdi=$PWM_CDI"],
+                devices=[device],
+                wait=True,
+                remove=True,
+            )
+        )
+        assert result["exit_code"] == 0 and "cdi=yes" in result["logs"], result
+        compose = Compose(wb)
+        (project / "cdi.yaml").write_text(
+            f"services:\n  gpu:\n    image: {IMAGE}\n    init: true\n    stop_grace_period: 1s\n"
+            f"    devices: ['{device}']\n    command: {command[:2] + [command[2] + '; sleep 60']!r}\n"
+        )
+        try:
+            name = run(compose.up(PROJECT, file="cdi.yaml", mount_project=False))["containers"][0]["name"]
+            run(asyncio.sleep(1))
+            assert "cdi=yes" in run(wb.logs(name))
+            assert run(wb.action(name, "restart", 1))["status"] == "running"
+            (entry,) = run(wb.overview(PROJECT))
+            assert entry["devices"] == [device] and entry["gpu"], entry
+        finally:
+            run(compose.down(PROJECT))
+    finally:
+        wb.config.allowed_devices = allowed

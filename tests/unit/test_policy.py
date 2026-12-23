@@ -97,3 +97,19 @@ def test_units():
     assert parse_bytes("512m") == 512 * 1024**2
     assert parse_bytes("2GB") == 2 * 1024**3
     assert parse_duration("7d") == 7 * 86400
+
+
+def test_cdi_devices_match_exactly(config):
+    config.allowed_devices = ["/dev/null", "nvidia.com/gpu=0", "nvidia.com/gpu=all"]
+    policy = Policy(config)
+    assert policy.device("nvidia.com/gpu=0") == "nvidia.com/gpu=0"
+    assert policy.device("nvidia.com/gpu=all") == "nvidia.com/gpu=all"
+    assert policy.device("/dev/null") == "/dev/null"
+    for bad in ("nvidia.com/gpu=1", "nvidia.com/gpu", "nvidia.com/gpu=0,nvidia.com/gpu=1", "amd.com/gpu=0"):
+        with pytest.raises(PolicyError):
+            policy.device(bad)
+
+
+def test_bad_allowed_device_is_refused(tmp_path):
+    with pytest.raises(ValueError, match="CDI"):
+        Config(project_roots=[str(tmp_path)], allowed_devices=["dri"])

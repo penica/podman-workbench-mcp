@@ -8,6 +8,10 @@ import re
 import tomllib
 from pathlib import Path
 
+# A Container Device Interface name, e.g. "nvidia.com/gpu=0". No commas: names are joined in a label.
+CDI_NAME = re.compile(
+    r"[A-Za-z][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)+/[A-Za-z][A-Za-z0-9_.-]*=[A-Za-z0-9][A-Za-z0-9_.:-]*"
+)
 _UNITS = {"": 1, "b": 1, "k": 1024, "m": 1024**2, "g": 1024**3}
 _DURATIONS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
 
@@ -34,6 +38,11 @@ def default_socket() -> str:
         return host.removeprefix("unix://")
     runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
     return f"{runtime}/podman/podman.sock"
+
+
+def default_state_dir() -> str:
+    base = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    return os.path.join(base, "podman-workbench-mcp")
 
 
 @dataclasses.dataclass
@@ -76,9 +85,23 @@ class Config:
     # Portal interface under /api/v1 (HTTP transport only); without api_token, auth_token applies to it
     api_enabled: bool = False
     api_token: str = ""
-    # Clean-up ("" = no automatic clean-up)
-    cleanup_max_age: str = ""
-    cleanup_interval: str = "1h"
+    # Idle clean-up (docs/CLEANUP.md), counted from the last activity. keep protects from removal only.
+    idle_cleanup: bool = False
+    idle_notify_running: str = "4h"
+    idle_stop_running: str = "8h"
+    idle_notify: str = "12h"  # containers that are not running
+    idle_delete: str = "1d"
+    idle_notify_unused: str = "5d"  # volumes, networks and built images that no container uses
+    idle_delete_unused: str = "14d"
+    idle_keep_reminder: str = "30d"
+    idle_extend_max: str = "24h"  # longest postponement of a stop per container_extend call
+    cleanup_interval: str = "15m"
+    # Use that counts as activity between two passes
+    idle_cpu_percent: float = 1.0
+    idle_network_bytes: str = "100k"
+    notify_spool: str = ""  # folder for notices; "" only logs them
+    state_dir: str = dataclasses.field(default_factory=default_state_dir)
+    cleanup_max_age: str = ""  # removed in 0.3.0; accepted and ignored
 
     def __post_init__(self) -> None:
         if not self.project_roots:
@@ -93,6 +116,9 @@ class Config:
             if not os.path.isabs(root) or os.path.realpath(root) == "/":
                 raise ValueError(f"build root must be an absolute path other than /: {root!r}")
         self.build_roots = [os.path.realpath(root) for root in self.build_roots]
+        for device in self.allowed_devices:
+            if not (os.path.isabs(device) or CDI_NAME.fullmatch(device)):
+                raise ValueError(f"allowed_devices: not an absolute path or a CDI name: {device!r}")
         key, sep, value = self.keep_label.partition("=")
         if not (key and sep and value) or key == self.label_key:
             raise ValueError("keep_label must be key=value, with a key other than label_key")
@@ -108,11 +134,20 @@ class Config:
             raise ValueError("need 0 < default_cpus <= max_cpus")
         if not 0 < parse_bytes(self.default_memory) <= parse_bytes(self.max_memory):
             raise ValueError("need 0 < default_memory <= max_memory")
-        for size in (self.max_build_context, self.max_output, self.log_max_size):
+        for size in (self.max_build_context, self.max_output, self.log_max_size, self.idle_network_bytes):
             parse_bytes(size)
-        for duration in (self.cleanup_max_age, self.cleanup_interval):
-            if duration:
-                parse_duration(duration)
+        for first, then in (
+            ("idle_notify_running", "idle_stop_running"),
+            ("idle_notify", "idle_delete"),
+            ("idle_notify_unused", "idle_delete_unused"),
+        ):
+            if not 0 < parse_duration(getattr(self, first)) < parse_duration(getattr(self, then)):
+                raise ValueError(f"need 0 < {first} < {then}")
+        for positive in ("idle_extend_max", "idle_keep_reminder", "cleanup_interval"):
+            if not parse_duration(getattr(self, positive)):
+                raise ValueError(f"{positive} must be longer than 0")
+        if self.notify_spool and not os.path.isabs(self.notify_spool):
+            raise ValueError("notify_spool must be an absolute path")
 
 
 def _convert(field: dataclasses.Field, value: str):

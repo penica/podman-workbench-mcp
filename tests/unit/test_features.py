@@ -10,6 +10,7 @@ import pytest
 from podman_workbench_mcp.client import split_streams
 from podman_workbench_mcp.compose import Compose, escape
 from podman_workbench_mcp.errors import PolicyError
+from podman_workbench_mcp.ops import is_gpu
 
 run = asyncio.run
 ID = "a" * 64
@@ -225,3 +226,37 @@ def test_devices_are_recorded_and_cannot_be_forged(wb, podman, root):
     compose = Compose(wb)
     document, _ = compose.rewrite("demo", *compose.load("demo", None, None))
     assert document["services"]["a"]["labels"]["podman-workbench.devices"] == "/dev/null"
+
+
+def test_cdi_device_is_passed_through_and_shown_as_gpu(wb, podman):
+    wb.config.allowed_devices = ["nvidia.com/gpu=all"]
+    podman.on("GET", "/images/alpine/exists", "")
+    podman.on("POST", "/containers/create", {"Id": ID})
+    run(wb.create("demo", "alpine", devices=["nvidia.com/gpu=all"]))
+    spec = podman.body("POST", "/containers/create")
+    assert spec["devices"] == [{"path": "nvidia.com/gpu=all"}]
+    assert spec["labels"]["podman-workbench.devices"] == "nvidia.com/gpu=all"
+    assert is_gpu("nvidia.com/gpu=all") and is_gpu("/dev/dri") and not is_gpu("vendor.com/net=0")
+
+
+def test_cdi_device_in_compose(wb, root):
+    wb.config.allowed_devices = ["nvidia.com/gpu=1"]
+    compose = Compose(wb)
+    data = {"services": {"gpu": {"image": "alpine", "devices": ["nvidia.com/gpu=1"]}}}
+    document, _ = compose.rewrite("demo", data, str(root / "demo"), False)
+    service = document["services"]["gpu"]
+    assert service["devices"] == ["nvidia.com/gpu=1"]
+    assert service["labels"]["podman-workbench.devices"] == "nvidia.com/gpu=1"
+    with pytest.raises(PolicyError):
+        data["services"]["gpu"]["devices"] = ["nvidia.com/gpu=0"]
+        compose.rewrite("demo", data, str(root / "demo"), False)
+
+
+def test_restart_survives_the_network_process_error(wb, podman):
+    info = {"Id": ID, "Name": "web", "Config": {"Labels": {"dev.project": "demo"}}}
+    podman.on("GET", f"/containers/{ID}/json", info | {"State": {"Status": "running"}})
+    error = {"message": "rootless netns: kill network process: permission denied"}
+    podman.on("POST", f"/containers/{ID}/restart", error, 500)
+    podman.on("POST", f"/containers/{ID}/start", "", 204)
+    assert run(wb.action(ID, "restart"))["status"] == "running"
+    assert podman.made("POST")[-1] == f"/containers/{ID}/start"

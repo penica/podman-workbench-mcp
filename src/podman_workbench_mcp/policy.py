@@ -6,7 +6,7 @@ import ipaddress
 import os
 import re
 
-from .config import Config, parse_bytes
+from .config import CDI_NAME, Config, parse_bytes
 from .errors import PolicyError
 
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
@@ -87,11 +87,16 @@ class Policy:
         return os.path.normpath(target)
 
     def device(self, device: str) -> str:
+        """A host path under an allowed one, or a CDI name exactly as listed."""
+        if isinstance(device, str) and CDI_NAME.fullmatch(device):
+            if device in self.config.allowed_devices:
+                return device
+            raise PolicyError(f"device {device!r} is not allowed (allowed: {self.config.allowed_devices})")
         if not isinstance(device, str) or ":" in device or not device.startswith("/dev/"):
-            raise PolicyError(f"invalid device: {device!r} (give a host path under /dev)")
+            raise PolicyError(f"invalid device: {device!r} (give a host path under /dev or a CDI name)")
         resolved = os.path.realpath(device)
         for allowed in self.config.allowed_devices:
-            if within(resolved, os.path.realpath(allowed)):
+            if os.path.isabs(allowed) and within(resolved, os.path.realpath(allowed)):
                 return resolved
         raise PolicyError(f"device {device!r} is not allowed (allowed: {self.config.allowed_devices})")
 

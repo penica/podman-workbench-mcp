@@ -18,9 +18,14 @@ from .client import PodmanClient
 from .compose import Compose
 from .config import Config, parse_duration
 from .errors import WorkbenchError
+from .idle import Cleaner
 from .ops import Workbench
 
 log = logging.getLogger("podman_workbench_mcp")
+
+
+def public(entry: dict) -> dict:
+    return {k: v for k, v in entry.items() if k not in ("label_keep", "full_id")}
 
 
 def instructions(config: Config) -> str:
@@ -38,6 +43,13 @@ def instructions(config: Config) -> str:
         f"{config.default_cpus} CPUs / {config.default_memory}, maximum {config.max_cpus} CPUs / "
         f"{config.max_memory}. Devices allowed: {', '.join(config.allowed_devices) or 'none'}. "
         "Remove what you no longer need."
+        + (
+            f" Idle running containers are stopped after {config.idle_stop_running} (container_extend "
+            f"postpones that) and removed after {config.idle_delete} without activity, announced to the "
+            "project lead first; set_keep protects from removal."
+            if config.idle_cleanup
+            else ""
+        )
     )
 
 
@@ -302,7 +314,7 @@ def create_server(config: Config, workbench: Workbench | None = None) -> MCPServ
     @tool
     async def image_list() -> list[dict]:
         """List local images."""
-        return await wb.images()
+        return [public(i) for i in await wb.images()]
 
     @tool
     async def image_pull(reference: str) -> dict:
@@ -317,7 +329,7 @@ def create_server(config: Config, workbench: Workbench | None = None) -> MCPServ
     @tool
     async def volume_list(project: str | None = None) -> list[dict]:
         """List volumes."""
-        return await wb.volumes(project)
+        return [public(v) for v in await wb.volumes(project)]
 
     @tool
     async def volume_create(project: str, name: str, keep: bool = False) -> dict:
@@ -332,7 +344,7 @@ def create_server(config: Config, workbench: Workbench | None = None) -> MCPServ
     @tool
     async def network_list(project: str | None = None) -> list[dict]:
         """List networks."""
-        return await wb.networks(project)
+        return [public(n) for n in await wb.networks(project)]
 
     @tool
     async def network_create(
@@ -374,6 +386,21 @@ def create_server(config: Config, workbench: Workbench | None = None) -> MCPServ
     async def compose_down(project: str, name: str | None = None, volumes: bool = False) -> dict:
         """Stop and remove a Compose stack; volumes=true also deletes its volumes."""
         return await compose.down(project, name, volumes)
+
+    @tool
+    async def container_extend(container: str, hours: int, reason: str) -> dict:
+        """Still needed: postpone the idle stop by 'hours' (at most 24 per call, call again to renew)."""
+        return await wb.extend(container, hours, reason)
+
+    @tool
+    async def set_keep(name: str, keep: bool = True, kind: str = "container") -> dict:
+        """Keep an object from removal: neither clean-up nor prune deletes it; keep=false ends that.
+
+        Idle running containers are still stopped.
+
+        kind: container (its whole stack, for Compose), stack, volume, network or image.
+        """
+        return await wb.set_keep(name, keep, kind)
 
     @tool
     async def prune(
@@ -447,19 +474,23 @@ def http_app(config: Config, server: MCPServer, wb: Workbench):
 
 
 async def cleanup_loop(config: Config, wb: Workbench) -> None:
+    cleaner = Cleaner(config, wb)
     while True:
         try:
-            report = await wb.prune(older_than=config.cleanup_max_age, volumes=True, images=True)
-            log.info("clean-up: %s", report)
+            report = await cleaner.run()
+            if any(report.values()):
+                log.info("idle clean-up: %s", report)
         except Exception:  # keep the loop alive whatever Podman answers
-            log.exception("clean-up failed")
+            log.exception("idle clean-up failed")
         await asyncio.sleep(parse_duration(config.cleanup_interval))
 
 
 async def serve(config: Config) -> None:
     wb = Workbench(config, PodmanClient(config.socket))
     server = create_server(config, wb)
-    cleaner = asyncio.create_task(cleanup_loop(config, wb)) if config.cleanup_max_age else None
+    if config.cleanup_max_age:
+        log.warning("cleanup_max_age is no longer used; see idle_cleanup in docs/CLEANUP.md")
+    cleaner = asyncio.create_task(cleanup_loop(config, wb)) if config.idle_cleanup else None
     try:
         if config.transport == "stdio":
             await server.run_stdio_async()

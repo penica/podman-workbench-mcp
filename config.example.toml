@@ -14,7 +14,7 @@ build_roots = []                  # <build root>/<project>: build context and re
 mount_scope = "project"           # "roots": may mount other projects too
 mount_project = true
 project_mount_mode = "rw"
-allowed_devices = []              # e.g. ["/dev/dri"]
+allowed_devices = []              # e.g. ["/dev/dri", "nvidia.com/gpu=all"]
 publish_address = "127.0.0.1"
 
 default_cpus = 2.0
@@ -26,5 +26,11 @@ log_max_size = "10m"              # also the maximum
 
 label_key = "dev.project"
 keep_label = "dev.keep=true"
-cleanup_max_age = ""              # e.g. "7d"; empty: no automatic clean-up
-cleanup_interval = "1h"
+# Idle clean-up (docs/CLEANUP.md)
+idle_cleanup = false
+idle_notify_running = "4h"        # running containers: notice, then stop
+idle_stop_running = "8h"
+idle_notify = "12h"               # containers that are not running: notice, then remove
+idle_delete = "1d"
+cleanup_interval = "15m"
+notify_spool = ""                 # existing folder for notices; empty: log only

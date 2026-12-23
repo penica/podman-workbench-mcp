@@ -21,7 +21,7 @@ async def check(read, write):
     async with ClientSession(read, write) as session:
         info = await session.initialize()
         assert info.server_info.version == __version__
-        assert len((await session.list_tools()).tools) == 27
+        assert len((await session.list_tools()).tools) == 29
         refused = await session.call_tool("container_run", {"project": "missing", "image": "alpine"})
         assert refused.is_error and "no project folder" in refused.content[0].text
 

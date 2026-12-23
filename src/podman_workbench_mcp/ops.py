@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import datetime as dt
 import json
 import logging
@@ -15,12 +16,20 @@ from contextlib import suppress
 from .client import PodmanClient, demux, pump, segment, split_streams
 from .config import Config, parse_bytes, parse_duration
 from .errors import PodmanError, PolicyError, WorkbenchError
+from .idle import CREATING, Store, stamp
 from .policy import DEVICES_LABEL, Policy, check_name, within
 
 COMPOSE_LABEL = "io.podman.compose.project"
 log = logging.getLogger(__name__)
 CGROUP_ROOT = "/sys/fs/cgroup"
 GPU_DEVICES = ("/dev/dri", "/dev/nvidia", "/dev/kfd")
+
+
+def is_gpu(device: str) -> bool:
+    """A GPU device node, or a CDI name of kind <vendor>/gpu."""
+    return device.startswith(GPU_DEVICES) or device.partition("=")[0].endswith("/gpu")
+
+
 # Some hosts (AppArmor profile of pasta) forbid Podman to stop the rootless network process: Podman then
 # reports an error although the container was stopped or removed.
 NETNS_ERROR = "rootless netns: kill network process"
@@ -54,6 +63,8 @@ class Workbench:
         self.config = config
         self.client = client
         self.policy = Policy(config)
+        self.store = Store(config.state_dir)
+        self.busy: dict[str, int] = {}  # units with a command running through this server
 
     def _trim(self, text: str) -> str:
         limit = parse_bytes(self.config.max_output)
@@ -71,6 +82,125 @@ class Workbench:
             raise PolicyError(f"{what} is not managed by this server (no {self.config.label_key} label)")
         return labels
 
+    # -- activity and keep --------------------------------------------------
+
+    def unit_key(self, ident: str, labels: dict | None) -> str:
+        """What ages as one: a whole Compose stack, or a single container."""
+        stack = (labels or {}).get(COMPOSE_LABEL)
+        return f"stack:{stack}" if stack else f"container:{ident}"
+
+    def kept(self, key: str, labels: dict | None) -> bool:
+        return self.policy.kept(labels) or self.store.kept(key)
+
+    def activity(self, key: str) -> dict:
+        """The activity record; all None if nothing is recorded yet. Reading it is not activity."""
+        item = self.store.items.get(key)
+        empty = ("last_activity", "last_action", "idle_seconds", "extended_until", "extend_reason")
+        if not item:
+            return dict.fromkeys(empty)
+        held = item.get("hold_until", 0) > self.store.clock()
+        return {
+            "extended_until": stamp(item["hold_until"]) if held else None,
+            "extend_reason": item.get("hold_reason") if held else None,
+            "last_activity": stamp(item["seen"]),
+            "last_action": item.get("what"),
+            "idle_seconds": max(int(self.store.clock() - item["seen"]), 0),
+        }
+
+    def record(self, what: str, info: dict) -> None:
+        """One log line per action on a container, and its activity record."""
+        labels = info["Config"].get("Labels") or {}
+        log.info(
+            "action=%s container=%s id=%s project=%s",
+            what,
+            str(info.get("Name", "")).lstrip("/"),
+            info["Id"][:12],
+            labels.get(self.config.label_key),
+        )
+        self.store.touch(self.unit_key(info["Id"], labels), what)
+
+    async def _used(self, name: str, what: str) -> dict:
+        """A managed container that a caller is working with: this is activity."""
+        info = await self._container(name)
+        self.record(what, info)
+        return info
+
+    async def extend(self, name: str, hours: int, reason: str) -> dict:
+        """Postpone the stop of an idle container (of its whole stack); calling again renews it."""
+        reason = " ".join(str(reason).split())[:200]
+        limit = parse_duration(self.config.idle_extend_max)
+        if not reason:
+            raise PolicyError("give a reason")
+        if not 0 < hours * 3600 <= limit:
+            raise PolicyError(f"hours must be more than 0 and at most {limit // 3600}")
+        info = await self._container(name)
+        key = self.unit_key(info["Id"], info["Config"].get("Labels"))
+        until = self.store.clock() + hours * 3600
+        self.store.extend(key, until, reason)
+        log.info("action=container_extend container=%s hours=%s reason=%r", name, hours, reason)
+        return {"name": name, "extended_until": stamp(until), "reason": reason}
+
+    async def set_keep(self, name: str, keep: bool = True, kind: str = "container") -> dict:
+        """Keep an object until further notice (or give it back to the clean-up)."""
+        if kind == "container":
+            info = await self._container(name)
+            labels = info["Config"].get("Labels")
+            key = self.unit_key(info["Id"], labels)
+        elif kind == "stack":
+            found = await self.client.get(
+                "/containers/json",
+                params={
+                    "all": "true",
+                    "filters": self._filters(extra=[f"{COMPOSE_LABEL}={check_name(name)}"]),
+                },
+            )
+            if not found:
+                raise PolicyError(f"no managed Compose stack {name!r}")
+            labels, key = found[0].get("Labels"), f"stack:{name}"
+        elif kind == "volume":
+            labels, key = (await self._volume(name)).get("Labels"), f"volume:{name}"
+        elif kind == "network":
+            labels, key = (await self._network(name)).get("labels"), f"network:{name}"
+        elif kind == "image":
+            data = await self.client.get(f"/images/{segment(name)}/json")
+            labels = self._owned(
+                data.get("Labels") or data.get("Config", {}).get("Labels"), f"image {name!r}"
+            )
+            key = f"image:{data['Id']}"
+        else:
+            raise PolicyError("kind must be container, stack, volume, network or image")
+        self.store.set_keep(key, keep)
+        result = {"kind": kind, "name": name, "keep": self.kept(key, labels)}
+        if not keep and result["keep"]:
+            result["note"] = "it was created with the keep label, which cannot be removed"
+        log.info("action=set_keep %s=%s keep=%s", kind, name, result["keep"])
+        return result
+
+    @contextlib.contextmanager
+    def working(self, *keys: str):
+        """Nothing under these keys is stopped or removed meanwhile; "creating" holds every removal."""
+        for key in keys:
+            self.busy[key] = self.busy.get(key, 0) + 1
+        try:
+            yield
+        finally:
+            for key in keys:
+                self.busy[key] -= 1
+                if not self.busy[key]:
+                    del self.busy[key]
+
+    async def _mark_resources(self, ident: str) -> None:
+        """The volumes, networks and image of a container have just been used."""
+        try:
+            info = await self.client.get(f"/containers/{ident}/json")
+        except PodmanError:
+            return
+        keys = [f"image:{info.get('Image')}"]
+        keys += [f"volume:{m['Name']}" for m in info.get("Mounts") or [] if m.get("Name")]
+        keys += [f"network:{n}" for n in info.get("NetworkSettings", {}).get("Networks") or {}]
+        for key in keys:
+            self.store.touch(key, "used by a container")
+
     # -- containers ---------------------------------------------------------
 
     async def _container(self, name: str) -> dict:
@@ -78,7 +208,13 @@ class Workbench:
         self._owned(data.get("Config", {}).get("Labels"), f"container {name!r}")
         return data
 
-    async def create(
+    async def create(self, project: str, image: str, **options) -> dict:
+        with self.working(CREATING):
+            result = await self._create(project, image, **options)
+            await self._mark_resources(result["id"])
+        return result
+
+    async def _create(
         self,
         project: str,
         image: str,
@@ -208,6 +344,10 @@ class Workbench:
             await self._ensure_image(image)
         response = await self.client.request("POST", "/containers/create", body=spec, timeout=600)
         data = response.json()
+        log.info(
+            "action=container_create container=%s id=%s project=%s", name or "-", data["Id"][:12], project
+        )
+        self.store.touch(f"container:{data['Id']}", "container_create")
         return {"id": data["Id"][:12], "warnings": data.get("Warnings") or []}
 
     async def run(
@@ -242,12 +382,13 @@ class Workbench:
             sending = asyncio.create_task(pump(*attached, stdin.encode(), limit))
         if wait:
             try:
-                response = await self.client.request(
-                    "POST",
-                    f"/containers/{ident}/wait",
-                    params={"condition": ["stopped", "exited"]},
-                    timeout=timeout,
-                )
+                with self.working(f"container:{ident}"):  # a caller is waiting for it
+                    response = await self.client.request(
+                        "POST",
+                        f"/containers/{ident}/wait",
+                        params={"condition": ["stopped", "exited"]},
+                        timeout=timeout,
+                    )
                 result["exit_code"] = int(response.text)
             except PodmanError as exc:
                 if "in time" not in str(exc):
@@ -259,11 +400,15 @@ class Workbench:
                 with suppress(asyncio.CancelledError, OSError):
                     await sending
             result["logs"] = await self._logs(ident, tail=1000)
+            log.info(
+                "action=container_run id=%s project=%s exit_code=%s", ident, project, result.get("exit_code")
+            )
             if remove:
                 await self.delete_container(ident, {"force": "true"})
                 result["removed"] = True
                 return result
         info = await self._container(ident)
+        self.record("container_run", info)
         result["status"] = info["State"]["Status"]
         result["ports"] = info.get("NetworkSettings", {}).get("Ports") or {}
         return result
@@ -284,7 +429,8 @@ class Workbench:
                 "exit_code": c.get("ExitCode"),
                 "created": c.get("Created"),
                 "ports": c.get("Ports") or [],
-                "keep": self.policy.kept(c.get("Labels")),
+                "keep": self.kept(self.unit_key(c["Id"], c.get("Labels")), c.get("Labels")),
+                **self.activity(self.unit_key(c["Id"], c.get("Labels"))),
             }
             for c in items or []
         ]
@@ -332,28 +478,55 @@ class Workbench:
             "created": _rfc3339(c.get("Created")),
             "started": _rfc3339(c.get("StartedAt")),
             "ports": ports,
-            "gpu": any(str(d).startswith(GPU_DEVICES) for d in devices),
+            "gpu": any(is_gpu(str(d)) for d in devices),
             "devices": devices,
             "disk_bytes": (c.get("Size") or {}).get("rwSize"),
-            "keep": self.policy.kept(labels),
+            **self._idle_state(self.unit_key(c["Id"], labels), labels, state in ("running", "paused")),
         }
 
+    def _idle_state(self, key: str, labels: dict, running: bool) -> dict:
+        """What the portal shows of the clean-up. stop_at and delete_at are the earliest times."""
+        state = {**self.activity(key), "keep": self.kept(key, labels), "stop_at": None, "delete_at": None}
+        item = self.store.items.get(key)
+        if not item or not self.config.idle_cleanup or self.config.label_key not in labels:
+            return state
+        config, seen, now = self.config, item["seen"], self.store.clock()
+        remove_after = parse_duration(config.idle_delete)
+        notice = remove_after - parse_duration(config.idle_notify)
+        announced = item.get("stage_at", now)  # a late notice moves the step back
+        if running:
+            stop_after = parse_duration(config.idle_stop_running)
+            stop = seen + stop_after
+            if item["stage"] == "stop-due":
+                stop = max(stop, announced + stop_after - parse_duration(config.idle_notify_running))
+            stop = max(stop, item.get("hold_until", 0))
+            state["stop_at"] = stamp(stop)
+            if not state["keep"]:
+                state["delete_at"] = stamp(max(seen + remove_after, stop + notice))
+        elif not state["keep"]:
+            delete = seen + remove_after
+            if item["stage"] == "delete-due":
+                delete = max(delete, announced + notice)
+            state["delete_at"] = stamp(delete)
+        return state
+
     async def inspect(self, name: str) -> dict:
-        return await self._container(name)
+        return await self._used(name, "container_inspect")
 
     async def action(self, name: str, action: str, timeout: int = 10) -> dict:
-        info = await self._container(name)
+        info = await self._used(name, f"container_{action}")
         if action == "stop":
             await self.stop_container(info["Id"], timeout)
+        elif action == "restart":
+            await self.restart_container(info["Id"], timeout)
         else:
-            params = {"timeout": timeout} if action == "restart" else None
             path = f"/containers/{info['Id']}/{action}"
-            await self.client.request("POST", path, params=params, ok=(304,), timeout=timeout + 120)
+            await self.client.request("POST", path, ok=(304,), timeout=timeout + 120)
         state = (await self._container(info["Id"]))["State"]
         return {"id": info["Id"][:12], "status": state["Status"], "exit_code": state.get("ExitCode")}
 
     async def remove(self, name: str, force: bool = False, volumes: bool = False) -> dict:
-        info = await self._container(name)
+        info = await self._used(name, "container_remove")
         await self.delete_container(info["Id"], {"force": str(force).lower(), "v": str(volumes).lower()})
         return {"removed": info["Id"][:12]}
 
@@ -374,6 +547,18 @@ class Workbench:
                 raise
             log.warning("stopped %s; %s", ident, exc)
 
+    async def restart_container(self, ident: str, timeout: int = 10) -> None:
+        try:
+            await self.client.request(
+                "POST", f"/containers/{ident}/restart", params={"timeout": timeout}, timeout=timeout + 120
+            )
+        except PodmanError as exc:
+            if NETNS_ERROR not in str(exc):
+                raise
+            # Podman gave up after stopping it: start it, unless it is running again.
+            await self.client.request("POST", f"/containers/{ident}/start", ok=(304,), timeout=timeout + 120)
+            log.warning("restarted %s; %s", ident, exc)
+
     async def delete_container(self, ident: str, params: dict, ok: tuple[int, ...] = ()) -> None:
         try:
             await self.client.request("DELETE", f"/containers/{ident}", params=params, ok=ok)
@@ -385,14 +570,19 @@ class Workbench:
                 raise
             log.warning("removed %s; %s", ident, exc)
 
-    async def remove_all(self, containers: list[dict], on_error=None) -> list[str]:
-        """Force-remove containers; one that others depend on is retried after them."""
+    async def remove_all(
+        self, containers: list[dict], on_error=None, force: bool = True, guard=None
+    ) -> list[str]:
+        """Remove containers; one that others depend on is retried after them. guard can call it off."""
         pending, removed = list(containers), []
         while pending:
             failed = []
             for c in pending:
+                if guard and not guard():
+                    return removed
                 try:
-                    await self.delete_container(c["id"], {"force": "true", "v": "true"}, ok=(404,))
+                    params = {"force": str(force).lower(), "v": "true"}
+                    await self.delete_container(c["id"], params, ok=(404,))
                     removed.append(c["name"])
                 except PodmanError as exc:
                     failed.append((c, exc))
@@ -413,7 +603,7 @@ class Workbench:
         return self._trim(demux(response.content))
 
     async def logs(self, name: str, tail: int = 200, since: str | None = None) -> str:
-        info = await self._container(name)
+        info = await self._used(name, "container_logs")
         return await self._logs(info["Id"], tail, since)
 
     async def exec(
@@ -429,7 +619,7 @@ class Workbench:
     ) -> dict:
         if not command:
             raise PolicyError("command must not be empty")
-        info = await self._container(name)
+        info = await self._used(name, "container_exec")
         body: dict = {
             "Cmd": command,
             "AttachStdin": stdin is not None,
@@ -444,12 +634,16 @@ class Workbench:
             f"/exec/{ident}/start", body={"Detach": False, "Tty": False}
         )
         limit = parse_bytes(self.config.max_output) * 2
+        unit = self.unit_key(info["Id"], info["Config"].get("Labels"))
         try:
-            data = await asyncio.wait_for(
-                pump(reader, writer, None if stdin is None else stdin.encode(), limit), timeout
-            )
+            with self.working(unit):
+                data = await asyncio.wait_for(
+                    pump(reader, writer, None if stdin is None else stdin.encode(), limit), timeout
+                )
         except TimeoutError:
             return {"timed_out": True, "note": "the process may still be running in the container"}
+        finally:
+            self.store.touch(unit, "container_exec")
         stdout, stderr = split_streams(data)
         status = await self.client.get(f"/exec/{ident}/json")
         for _ in range(50):  # the exit code can arrive shortly after the output ends
@@ -464,7 +658,7 @@ class Workbench:
         }
 
     async def top(self, name: str) -> list[dict]:
-        info = await self._container(name)
+        info = await self._used(name, "container_top")
         data = await self.client.get(
             f"/containers/{info['Id']}/top",
             params=[("stream", "false"), ("ps_args", "-eo"), ("ps_args", "pid,ppid,pgid,sid,user,args")],
@@ -485,7 +679,7 @@ class Workbench:
 
     async def stats(self, name: str | None = None, project: str | None = None) -> list[dict]:
         if name:
-            ids = [(await self._container(name))["Id"]]
+            ids = [(await self._used(name, "container_stats"))["Id"]]
         else:
             ids = [c["id"] for c in await self.list_containers(project, all=False)]
         if not ids:
@@ -510,7 +704,9 @@ class Workbench:
                 "size": i.get("Size"),
                 "created": i.get("Created"),
                 "project": (i.get("Labels") or {}).get(self.config.label_key),
-                "keep": self.policy.kept(i.get("Labels")),
+                "keep": self.kept(f"image:{i['Id']}", i.get("Labels")),
+                "label_keep": self.policy.kept(i.get("Labels")),
+                "full_id": i["Id"],
             }
             for i in items or []
         ]
@@ -528,6 +724,7 @@ class Workbench:
                 raise PodmanError(f"Podman: {data['error']}")
             if data.get("id"):
                 result = {"image": reference, "id": data["id"][:12]}
+        log.info("action=image_pull image=%s", reference)
         return result
 
     async def _ensure_image(self, image: str) -> None:
@@ -550,9 +747,19 @@ class Workbench:
                 "DELETE", f"/images/{segment(name)}", params={"force": str(force).lower()}
             )
         ).json()
+        log.info("action=image_remove image=%s", name)
         return {"untagged": data.get("Untagged") or [], "deleted": data.get("Deleted") or []}
 
-    async def build(
+    async def build(self, project: str, tag: str, **options) -> dict:
+        with self.working(CREATING):
+            result = await self._build(project, tag, **options)
+            if self.config.idle_cleanup:  # a rebuild from cache is use of an existing image
+                with contextlib.suppress(PodmanError):
+                    data = await self.client.get(f"/images/{segment(tag)}/json")
+                    self.store.touch(f"image:{data['Id']}", "image_build")
+        return result
+
+    async def _build(
         self,
         project: str,
         tag: str,
@@ -624,6 +831,7 @@ class Workbench:
                 output.append(stream)
                 if len(stream.strip()) == 64:
                     image = stream.strip()[:12]
+        log.info("action=image_build image=%s project=%s", tag, project)
         return {"tag": tag, "id": image, "output": self._trim("".join(output))}
 
     def _pack(self, directory: str, archive) -> None:
@@ -667,7 +875,8 @@ class Workbench:
                 "name": v["Name"],
                 "project": (v.get("Labels") or {}).get(self.config.label_key),
                 "created": v.get("CreatedAt"),
-                "keep": self.policy.kept(v.get("Labels")),
+                "keep": self.kept(f"volume:{v['Name']}", v.get("Labels")),
+                "label_keep": self.policy.kept(v.get("Labels")),
             }
             for v in items or []
         ]
@@ -679,11 +888,13 @@ class Workbench:
             "/volumes/create",
             body={"Name": check_name(name), "Label": self.policy.labels(project, keep=keep)},
         )
+        log.info("action=volume_create volume=%s project=%s", name, project)
         return {"created": name}
 
     async def remove_volume(self, name: str, force: bool = False) -> dict:
         await self._volume(name)
         await self.client.request("DELETE", f"/volumes/{segment(name)}", params={"force": str(force).lower()})
+        log.info("action=volume_remove volume=%s", name)
         return {"removed": name}
 
     async def networks(self, project: str | None = None) -> list[dict]:
@@ -695,7 +906,8 @@ class Workbench:
                 "created": n.get("created"),
                 "subnets": n.get("subnets") or [],
                 "internal": n.get("internal", False),
-                "keep": self.policy.kept(n.get("labels")),
+                "keep": self.kept(f"network:{n['name']}", n.get("labels")),
+                "label_keep": self.policy.kept(n.get("labels")),
             }
             for n in items or []
         ]
@@ -713,11 +925,13 @@ class Workbench:
         if subnet:
             body["subnets"] = [{"subnet": self.policy.subnet(subnet)}]
         await self.client.request("POST", "/networks/create", body=body)
+        log.info("action=network_create network=%s project=%s", name, project)
         return {"created": name}
 
     async def remove_network(self, name: str) -> dict:
         await self._network(name)
         await self.client.request("DELETE", f"/networks/{segment(name)}")
+        log.info("action=network_remove network=%s", name)
         return {"removed": name}
 
     # -- clean-up -------------------------------------------------------------
@@ -776,6 +990,10 @@ class Workbench:
                     continue
                 if _epoch(i["created"]) <= cutoff:
                     await delete("images", (i["names"] or [i["id"]])[0], f"/images/{i['id']}")
+        if not dry_run:
+            for kind in ("containers", "networks", "volumes", "images"):
+                for item in report[kind]:
+                    log.info("action=prune removed %s %s project=%s", kind[:-1], item, project or "*")
         return report
 
     async def version(self) -> dict:

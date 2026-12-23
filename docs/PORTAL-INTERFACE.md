@@ -16,7 +16,9 @@ is meant to be shared with libvirt-workbench-mcp.
 - `GET /api/v1/containers[?project=<p>]`: `{"containers": [...]}`. Each entry:
   `id`, `name`, `project` (null if unassigned), `compose_project`, `image`, `state`, `exit_code`,
   `created`, `started`, `ports` (`host_ip`, `host_port`, `container_port`, `protocol`),
-  `gpu` (true if a GPU device is attached), `devices`, `disk_bytes` (writable layer only), `keep`.
+  `gpu` (true if a GPU device is attached), `devices`, `disk_bytes` (writable layer only), `keep`,
+  and since 0.3.0 `last_activity`, `last_action`, `idle_seconds`, `extended_until`, `extend_reason`,
+  `stop_at`, `delete_at` (all may be null; see [CLEANUP.md](CLEANUP.md)). Reading is not activity; logs are.
 - `GET /api/v1/containers/{id}/logs?tail=200&since=10m`: `{"logs": "..."}`.
   `started` is null if it never ran, `exit_code` is null unless it has ended, `disk_bytes` may be null.
   `id` in the calls below may also be the container name.
@@ -30,6 +32,8 @@ is meant to be shared with libvirt-workbench-mcp.
 - `POST /api/v1/containers/{id}/stop?timeout=10`
 - `POST /api/v1/containers/{id}/restart?timeout=10`
 - `DELETE /api/v1/containers/{id}?force=false`
+- `POST /api/v1/containers/{id}/keep`, body `{"keep": true}`: never removed (still stopped when idle).
+- `POST /api/v1/containers/{id}/extend`, body `{"hours": 8, "reason": "..."}`: postpone the idle stop.
 - `POST /api/v1/projects/{project}/prune`, body `{"older_than": "0s", "include_running": false,
   "volumes": false, "images": false, "dry_run": true}`; answers what was (or would be) removed.
   Objects with the keep label are skipped. `dry_run` defaults to true here.

@@ -20,7 +20,7 @@ A TOML file (`--config` or `PWM_CONFIG`) and `PWM_<KEY>` environment variables; 
 | `mount_scope` | `project` | `project`: own folder only; `roots`: anything under a project root |
 | `mount_project` | `true` | mount the project folder into containers at the same path |
 | `project_mount_mode` | `rw` | `rw` or `ro` |
-| `allowed_devices` | none | host devices (or folders of devices) a container may use |
+| `allowed_devices` | none | host devices (or folders of devices) under `/dev`, and CDI names, a container may use |
 | `publish_address` | `127.0.0.1` | every published port is bound to this address |
 | `default_cpus`, `max_cpus` | `2`, `4` | CPU limit per container |
 | `default_memory`, `max_memory` | `2g`, `8g` | memory limit per container (no extra swap) |
@@ -28,12 +28,21 @@ A TOML file (`--config` or `PWM_CONFIG`) and `PWM_<KEY>` environment variables; 
 | `log_driver`, `log_max_size` | `k8s-file`, `10m` | container logs; the size is also the maximum |
 | `max_build_context`, `max_output` | `1g`, `200k` | size limits |
 | `label_key` | `dev.project` | label that holds the project name |
-| `keep_label` | `dev.keep=true` | objects with it are skipped by `prune` and clean-up |
-| `cleanup_max_age` | empty | remove managed objects older than this |
-| `cleanup_interval` | `1h` | how often to do that |
+| `keep_label` | `dev.keep=true` | objects with it are never removed by `prune` or clean-up |
+| `idle_cleanup` | `false` | announce, stop and remove unused objects ([CLEANUP.md](CLEANUP.md)) |
+| `idle_notify_running`, `idle_stop_running` | `4h`, `8h` | idle running containers |
+| `idle_notify`, `idle_delete` | `12h`, `1d` | containers that are not running |
+| `idle_notify_unused`, `idle_delete_unused` | `5d`, `14d` | unused volumes, networks, built images |
+| `idle_keep_reminder`, `idle_extend_max` | `30d`, `24h` | reminder for kept objects; longest postponement |
+| `idle_cpu_percent`, `idle_network_bytes` | `1`, `100k` | use that counts as activity |
+| `cleanup_interval` | `15m` | time between passes |
+| `notify_spool` | empty | folder for notices; empty: log only |
+| `state_dir` | `~/.local/state/podman-workbench-mcp` | activity records and keep flags |
 
-## Clean-up
-With `cleanup_max_age` set, the server removes stopped containers, and unused networks, volumes and built
-images, that carry the project label and were **created** longer ago than that. A volume's data is lost even
-if it was used recently. Create what must stay with `keep=true` (or the keep label in a Compose file).
-Pulled images have no label and are never removed automatically.
+## Devices
+Entries of `allowed_devices` are host paths under `/dev` (a folder allows what is in it) or
+[CDI](https://github.com/cncf-tags/container-device-interface) names such as `nvidia.com/gpu=0`. A CDI name must
+be listed exactly as it is asked for: `nvidia.com/gpu=all` does not allow `nvidia.com/gpu=0`, nor the other way
+round. The host has to provide the CDI specification (for NVIDIA: `nvidia-ctk cdi generate`). Use them in
+`devices` of `container_run`, `container_create` and a Compose service; `deploy.resources.reservations` is
+ignored.

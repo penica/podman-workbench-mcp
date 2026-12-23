@@ -2,6 +2,27 @@
 
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - 2026-12-23
+- CDI devices (e.g. `nvidia.com/gpu=all`) can be listed in `allowed_devices` and used by containers and Compose
+  services; such containers show `gpu: true`.
+- Restart works on hosts where Podman cannot stop its network process (AppArmor).
+- `allowed_devices` entries that are neither an absolute path nor a CDI name are refused at start.
+- Documentation: measured network isolation (containers on different normal networks reach each other by IP
+  address, and can reach the server when it does not listen on `127.0.0.1`); installation guide and README
+  cover GPUs, idle clean-up, the portal API and the current limits.
+- Documentation: a host firewall rule that keeps the server's containers away from its port.
+
+## [0.3.1] - 2026-12-22
+- Idle clean-up: traffic through the published ports of containers on a bridge network (Compose stacks,
+  `network`) is counted as activity; it passes over loopback and was missed.
+
+## [0.3.0] - 2026-12-22
+- Idle clean-up (`idle_cleanup`): counted from the last activity, with a notice before anything is stopped or
+  removed. New tools `set_keep` and `container_extend`, and the same in the portal API.
+- Activity record per container in `container_list` and the portal API; one log line per action.
+- **Changed:** `cleanup_max_age` is ignored. `keep` protects from removal only, not from the idle stop.
+  `cleanup_interval` defaults to `15m`.
+
 ## [0.2.3] - 2026-12-22
 Documentation and sample file only; first public release.
 - Example paths are under `/opt`.

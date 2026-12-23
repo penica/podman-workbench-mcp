@@ -49,6 +49,7 @@ def config(root):
         allowed_devices=["/dev/null"],
         publish_address="192.0.2.1",
         socket="/nonexistent",
+        state_dir=str(root.parent / "state"),
     )
 
 

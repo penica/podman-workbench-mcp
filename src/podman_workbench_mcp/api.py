@@ -53,7 +53,7 @@ def _ident(request: Request, name: str = "ident") -> str:
         raise ValueError(str(exc)) from exc
 
 
-async def _prune_options(request: Request) -> dict:
+async def _json_body(request: Request, fields: dict[str, type]) -> dict:
     """Strict types: the string "false" must never switch a deletion on."""
     raw = bytearray()
     async for chunk in request.stream():
@@ -64,11 +64,11 @@ async def _prune_options(request: Request) -> dict:
     if not isinstance(body, dict):
         raise ValueError("the body must be a JSON object")
     for key, value in body.items():
-        if key not in PRUNE_FIELDS:
+        if key not in fields:
             raise ValueError(f"unknown field: {key}")
-        if type(value) is not PRUNE_FIELDS[key]:
-            raise ValueError(f"{key} must be of type {PRUNE_FIELDS[key].__name__}")
-    return {"dry_run": True, **body}
+        if type(value) is not fields[key]:
+            raise ValueError(f"{key} must be of type {fields[key].__name__}")
+    return body
 
 
 def create_api(wb: Workbench, security: TransportSecuritySettings) -> Starlette:
@@ -132,8 +132,19 @@ def create_api(wb: Workbench, security: TransportSecuritySettings) -> Starlette:
     async def remove(request):
         return await wb.remove(_ident(request), force=_flag(request, "force"))
 
+    async def keep(request):
+        body = await _json_body(request, {"keep": bool})
+        return await wb.set_keep(_ident(request), body.get("keep", True))
+
+    async def extend(request):
+        body = await _json_body(request, {"hours": int, "reason": str})
+        if set(body) != {"hours", "reason"}:
+            raise ValueError("hours and reason are required")
+        return await wb.extend(_ident(request), body["hours"], body["reason"])
+
     async def prune(request):
-        return await wb.prune(_ident(request, "project"), **await _prune_options(request))
+        options = {"dry_run": True, **await _json_body(request, PRUNE_FIELDS)}
+        return await wb.prune(_ident(request, "project"), **options)
 
     async def http_error(request, exc: HTTPException):
         code = {404: "not_found", 405: "method_not_allowed"}.get(exc.status_code, "bad_request")
@@ -145,6 +156,8 @@ def create_api(wb: Workbench, security: TransportSecuritySettings) -> Starlette:
         route("/containers/{ident}/logs", "GET", logs),
         *(route(f"/containers/{{ident}}/{a}", "POST", action(a)) for a in ("start", "stop", "restart")),
         route("/containers/{ident}", "DELETE", remove),
+        route("/containers/{ident}/keep", "POST", keep),
+        route("/containers/{ident}/extend", "POST", extend),
         route("/projects/{project}/prune", "POST", prune),
     ]
     return Starlette(routes=routes, exception_handlers={HTTPException: http_error})

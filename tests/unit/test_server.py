@@ -8,7 +8,7 @@ from podman_workbench_mcp.server import BearerAuth, create_server, security_sett
 
 def test_all_tools_are_registered(config, wb):
     tools = {t.name for t in asyncio.run(create_server(config, wb).list_tools())}
-    assert len(tools) == 27
+    assert len(tools) == 29
     assert {"version", "container_run", "image_build", "compose_up", "prune"} <= tools
 
 

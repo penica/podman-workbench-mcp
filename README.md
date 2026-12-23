@@ -1,7 +1,8 @@
 # podman-workbench-mcp
 
 > **Security:** without authentication, anyone who can reach the port has full control: they can run
-> containers as the server's user. Keep it on `127.0.0.1`, or set `auth_token`, before opening it to a network.
+> containers as the server's user. Keep it on `127.0.0.1`, or set `auth_token` before opening it to a network.
+> Containers that the server runs can reach it too when it listens on another address.
 
 An MCP server that lets coding agents run **test containers** with rootless Podman, inside a policy you
 configure. Agents can run, build, exec, start Compose stacks and clean up; they cannot ask for privileged
@@ -14,6 +15,26 @@ For testing and test builds, not for production.
 - Podman 5 with its API socket (`systemctl --user enable --now podman.socket`).
 - `podman-compose` 1.5 or newer for the Compose tools.
 - The server runs on the Podman host: it checks paths and devices there, and reads memory peaks from cgroups.
+- For NVIDIA GPUs: the NVIDIA driver and Container Toolkit on the host, with a CDI specification.
+
+## Features
+- **Policy:** project labels and mounts, CPU, memory and process limits, ports on one address, a device list.
+- **GPUs:** host devices such as `/dev/dri`, and [CDI](docs/CONFIGURATION.md#devices) names such as
+  `nvidia.com/gpu=0` or `nvidia.com/gpu=all` (checked on a host with two NVIDIA cards).
+- **Idle clean-up** (off by default): notice, then stop, then removal of unused test objects;
+  `container_extend` postpones a stop, `set_keep` prevents removal ([docs](docs/CLEANUP.md)).
+- **Portal API** (off by default, `api_enabled`): JSON under `/api/v1` to list, watch logs of, stop, start,
+  remove and prune containers, for a dashboard ([docs](docs/PORTAL-INTERFACE.md)).
+
+## Current limits
+- Projects are not isolated from each other: there are no identities.
+- Containers on different normal networks reach each other by IP address; only internal networks are
+  separated. The server installs no firewall rules.
+- GPUs are not divided and total resource use is not limited.
+- On Ubuntu 26.04 an AppArmor profile can make Podman report
+  `rootless netns: kill network process: permission denied` ([details](docs/DEPLOYMENT.md#apparmor-on-ubuntu)).
+
+All of them: [docs/SECURITY.md](docs/SECURITY.md).
 
 ## Install and run
 ```sh
@@ -61,18 +82,19 @@ marked ASK HUMAN.
 ## Tools
 - Containers: `container_run`, `container_create`, `container_exec`, `container_top`, `container_list`,
   `container_inspect`, `container_logs`, `container_stats`, `container_start`, `container_stop`,
-  `container_restart`, `container_remove`
+  `container_restart`, `container_remove`, `container_extend`
 - Images: `image_build`, `image_pull`, `image_list`, `image_remove`
 - Volumes and networks: `volume_create`, `volume_list`, `volume_remove`, `network_create`, `network_list`,
   `network_remove`
 - Compose: `compose_up`, `compose_ps`, `compose_down`
-- Other: `prune`, `version`
+- Other: `prune`, `set_keep`, `version`
 
 ## Documentation
 - [Configuration](docs/CONFIGURATION.md), [sample file](config.example.toml)
 - [Installation by a coding agent](docs/INSTALL-FOR-AI.md)
 - [Deployment as a service](docs/DEPLOYMENT.md)
 - [Security model and limits](docs/SECURITY.md)
+- [Idle clean-up](docs/CLEANUP.md): notice, then stop, then remove unused test objects (off by default)
 - [Publishing a port without giving the application network access](docs/EGRESS.md)
 - [Portal interface](docs/PORTAL-INTERFACE.md): JSON API under `/api/v1`
 

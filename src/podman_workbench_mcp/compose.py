@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
 import shutil
@@ -17,6 +18,7 @@ import yaml
 
 from .client import segment
 from .errors import PodmanError, PolicyError, WorkbenchError
+from .idle import CREATING
 from .ops import COMPOSE_LABEL, Workbench
 from .policy import DEVICES_LABEL, check_name
 
@@ -65,6 +67,8 @@ _PORT = re.compile(
     r"(?:(?:\[[0-9a-fA-F:.]*\]|\d{1,3}(?:\.\d{1,3}){3}):)?"
     r"(?:(?P<host>\d+(?:-\d+)?)?:)?(?P<container>\d+(?:-\d+)?)(?:/(?P<proto>tcp|udp))?"
 )
+
+log = logging.getLogger(__name__)
 
 
 def interpolate(value, variables: dict[str, str]):
@@ -340,6 +344,12 @@ class Compose:
         mount_project: bool | None = None,
     ) -> dict:
         compose_name = self.name(project, name)
+        stack = f"stack:{compose_name}"
+        with self.workbench.working(CREATING, stack):
+            self.workbench.store.touch(stack, "compose_up")
+            return await self._up(project, name, compose_name, file, env, build, mount_project)
+
+    async def _up(self, project, name, compose_name, file, env, build, mount_project) -> dict:
         data, directory = self.load(project, file, env)
         document, builds = self.rewrite(project, data, directory, mount_project)
         await self._check_free(project, compose_name, document)
@@ -361,6 +371,7 @@ class Compose:
                 await self.workbench.pull(service["image"])
             else:
                 await self.workbench._ensure_image(service["image"])
+        log.info("action=compose_up stack=%s project=%s", compose_name, project)
         output = await self._run(compose_name, document, "up", "-d")
         await self._limit_swap(project, name, compose_name, document)
         return {
@@ -449,13 +460,17 @@ class Compose:
     async def ps(self, project: str, name: str | None = None) -> list[dict]:
         compose_name = self.name(project, name)
         containers = await self.workbench.list_containers(project)
-        return [c for c in containers if c["compose_project"] == compose_name]
+        found = [c for c in containers if c["compose_project"] == compose_name]
+        if found:  # asking about a stack is activity
+            self.workbench.store.touch(f"stack:{compose_name}", "compose_ps")
+        return found
 
     async def down(self, project: str, name: str | None = None, volumes: bool = False) -> dict:
         """Remove the containers and networks (optionally volumes) of a Compose project through the API."""
         compose_name = self.name(project, name)
         client = self.workbench.client
         removed: dict = {"containers": [], "networks": [], "volumes": []}
+        log.info("action=compose_down stack=%s project=%s", compose_name, project)
         containers = await self.ps(project, name)
         for c in containers:
             await self.workbench.stop_container(c["id"])
